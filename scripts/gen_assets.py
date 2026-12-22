@@ -2,19 +2,26 @@
 # requires-python = ">=3.10"
 # dependencies = []
 # ///
-"""Generate the pixel-art synthwave SVGs for the GitHub profile README.
+"""Generate the pixel-art deep-space SVGs for the GitHub profile README.
 
 Run:   uv run scripts/gen_assets.py
 Writes assets/header.svg and assets/terminal.svg.
 
-Everything is drawn on a pixel grid (one "unit" = P svg px) and animated with
-CSS and SMIL only, which GitHub keeps when it shows an SVG through <img>.
+The look borrows from the James Webb Space Telescope images: blue gas, dusty
+amber cliffs lit from above, and stars with Webb's six-point diffraction
+spikes. Everything sits on a pixel grid (one "unit" = P svg px). The nebula is
+procedural noise with ordered dithering, baked into small indexed PNGs inside
+the SVG; stars, text and the little telescope are SVG rects. Animation is CSS
+and SMIL only, which GitHub keeps when it shows an SVG through <img>.
 Edit NAME / TAGLINE / TERMINAL below and re-run to change the text.
 """
 from __future__ import annotations
 
+import base64
 import math
 import random
+import struct
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -32,27 +39,23 @@ TERMINAL = [
     ("out", "DOCKER · CI/CD WITH GITHUB ACTIONS"),
 ]
 
-# Muted synthwave: low-saturation dusk colours, one cool accent.
+# Muted Webb palette: steel-blue gas, rust/amber dust, cool and warm stars.
 PAL = {
-    "sky": ["#0c0a18", "#100d1f", "#151126", "#1b152e", "#211a36", "#281f3d"],
-    "sun": ["#dcae84", "#d39a7e", "#c6857c", "#b4727d", "#9c6381", "#805682"],
-    "halo": "#3a2c50",
-    "mtn_back": "#1a1530",
-    "mtn_back_rim": "#4a3b66",
-    "mtn_front": "#0f0c1c",
-    "mtn_front_rim": "#2e2548",
-    "ground": "#0d0b19",
-    "grid": "#5e4d82",
-    "horizon": "#8a6f9e",
-    "star": "#d6cde6",
-    "text": "#ece1d0",
-    "text_low": "#d8b9a2",
-    "shadow": "#5a4370",
-    "accent": "#8fb5b0",
-    "panel": "#100d1d",
-    "bar": "#171329",
-    "border": "#3d3159",
-    "dim": "#8a80a3",
+    "space": ["#04060c", "#070b15", "#0a101d"],
+    "gas": ["#0d1b2d", "#13263c", "#1a334c", "#22425d", "#2d526e", "#3a6380"],
+    "cliff": ["#0f0b0a", "#1a120f", "#281a13", "#3a251a", "#503221", "#6a4228",
+              "#8a5936", "#ad7a4c"],
+    "haze": "#b07a4a",
+    "star_dim": "#4f5b72", "star_mid": "#8f9db5", "star_hi": "#dfe5ee",
+    "gal_halo": "#5e4234", "gal_core": "#b98660",
+    "text": "#eef1f5", "text_low": "#c4d2e3", "shadow": "#05080f",
+    "accent": "#cfa06c",
+    "gold": ["#dcbb78", "#ad8a4d", "#5f4a2b"],
+    "shield": ["#b2abc4", "#857d9e", "#5a5473"],
+    "beacon": "#c97b6b",
+    "panel": "#070b14", "bar": "#0d1422", "border": "#26354f",
+    "prompt": "#cfa06c", "cmd": "#e8ecf2", "out": "#9db6d2", "dim": "#6c7d97",
+    "dots": ["#a8665a", "#cfa06c", "#7fa3c4"],
 }
 
 # 5x7 pixel font (variable width for space and the middle dot).
@@ -106,7 +109,10 @@ FONT = {
     "?": ["01110", "10001", "00001", "00010", "00100", "00000", "00100"],
 }
 
+BAYER = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]]
 
+
+# ------------------------------------------------------------------ small helpers
 def glyph(ch: str) -> list[str]:
     return FONT.get(ch.upper(), FONT["?"])
 
@@ -164,209 +170,324 @@ def discrete(attr, values, dur, key_times=None):
             f'calcMode="discrete" repeatCount="indefinite"/>')
 
 
-def ridge(rnd, width, maxh, rough, center_dip):
-    """Midpoint-displacement mountain heights, lower in the middle for the sun."""
-    n = 256
-    h = [0.0] * (n + 1)
-    h[0], h[n] = rnd.random(), rnd.random()
-    step, amp = n, 1.0
-    while step > 1:
-        half = step // 2
-        for i in range(half, n, step):
-            h[i] = (h[i - half] + h[i + half]) / 2 + (rnd.random() - 0.5) * amp
-        step, amp = half, amp * rough
-    lo, hi = min(h), max(h)
-    h = [(v - lo) / (hi - lo) for v in h]
-    out = []
-    for x in range(width):
-        d = abs(x - width / 2) / (width / 2)
-        env = center_dip + (1 - center_dip) * d ** 1.3
-        out.append(max(1, round(h[x] * maxh * env + 1)))
-    return out
+def rgb(hex_colour: str, alpha: int = 255) -> tuple[int, int, int, int]:
+    h = hex_colour.lstrip("#")
+    return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), alpha
 
 
-def columns(heights, base, p, fill, rim):
-    """Mountain silhouette as merged column runs plus a 1-px lit rim."""
-    body, top = [], []
-    x = 0
-    while x < len(heights):
-        w = 1
-        while x + w < len(heights) and heights[x + w] == heights[x]:
-            w += 1
-        hgt = heights[x]
-        body.append(r(x, base - hgt, w, hgt, p))
-        top.append(r(x, base - hgt, w, 1, p))
-        x += w
-    return (f'<g fill="{fill}">{"".join(body)}</g>'
-            f'<g fill="{rim}">{"".join(top)}</g>')
+def clamp(v, lo=0.0, hi=1.0):
+    return lo if v < lo else hi if v > hi else v
+
+
+def dq(v, n, x, y):
+    """Quantize v in [0,1] to 0..n-1 with 4x4 ordered (Bayer) dithering."""
+    t = (BAYER[y % 4][x % 4] + 0.5) / 16
+    return max(0, min(n - 1, int(v * (n - 1) + t)))
+
+
+class Noise:
+    """Smooth value noise with fractal sums; deterministic per seed."""
+
+    def __init__(self, seed: int):
+        rnd = random.Random(seed)
+        self.t = [rnd.random() for _ in range(1024)]
+
+    def _lat(self, ix, iy):
+        h = (ix * 73856093) ^ (iy * 19349663)
+        h = (h ^ (h >> 13)) * 1274126177
+        return self.t[h & 1023]
+
+    def v(self, x, y):
+        ix, iy = math.floor(x), math.floor(y)
+        fx, fy = x - ix, y - iy
+        sx, sy = fx * fx * (3 - 2 * fx), fy * fy * (3 - 2 * fy)
+        a, b = self._lat(ix, iy), self._lat(ix + 1, iy)
+        c, d = self._lat(ix, iy + 1), self._lat(ix + 1, iy + 1)
+        top, bot = a + (b - a) * sx, c + (d - c) * sx
+        return top + (bot - top) * sy
+
+    def fbm(self, x, y, octaves=5):
+        s, amp, f, norm = 0.0, 1.0, 1.0, 0.0
+        for _ in range(octaves):
+            s += amp * self.v(x * f, y * f)
+            norm += amp
+            amp *= 0.5
+            f *= 2.0
+        return s / norm
+
+
+def png_indexed(grid, palette, scale) -> bytes:
+    """Indexed PNG (with per-entry alpha) of a grid of palette indices, upscaled."""
+    h, w = len(grid), len(grid[0])
+    raw = bytearray()
+    for row in grid:
+        line = bytes(i for i in row for _ in range(scale))
+        raw += b"\x00" + line
+        for _ in range(scale - 1):  # repeated rows: "Up" filter, all zeros
+            raw += b"\x02" + bytes(len(line))
+
+    def chunk(kind, data):
+        return (struct.pack(">I", len(data)) + kind + data
+                + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF))
+
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", w * scale, h * scale, 8, 3, 0, 0, 0))
+            + chunk(b"PLTE", b"".join(bytes(c[:3]) for c in palette))
+            + chunk(b"tRNS", bytes(c[3] for c in palette))
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+            + chunk(b"IEND", b""))
+
+
+def image(grid, palette, p, extra=""):
+    data = base64.b64encode(png_indexed(grid, palette, p)).decode()
+    return (f'<image width="{len(grid[0]) * p}" height="{len(grid) * p}" '
+            f'style="image-rendering:pixelated" href="data:image/png;base64,{data}"{extra}/>')
 
 
 # --------------------------------------------------------------------------- header
+P, W, H = 4, 240, 84
+PAN_GAS, PAN_CLIFF = 8, 20          # units each layer drifts (parallax)
+NAME_BOX = (76, 6, 164, 24)         # x0, y0, x1, y1 kept clear of stars
+TAG_BOX = (14, 24, 226, 35)
+
+
+def in_box(x, y, box, m=0):
+    return box[0] - m <= x <= box[2] + m and box[1] - m <= y <= box[3] + m
+
+
+def text_calm(x, y):
+    """1 behind the text, falling to 0 away from it: keeps the words readable."""
+    dx = max(0, abs(x - W / 2) - 70) / 30
+    dy = max(0, abs(y - 20) - 10) / 10
+    return clamp(1 - math.hypot(dx, dy))
+
+
+def gas_layer(nz: Noise, rnd: random.Random):
+    gw = W + PAN_GAS
+    pal_hex = PAL["space"] + PAL["gas"] + [PAL["star_dim"], PAL["star_mid"], PAL["star_hi"],
+                                          PAL["gal_halo"], PAL["gal_core"]]
+    ix = {k: i for i, k in enumerate(["sp0", "sp1", "sp2", "g1", "g2", "g3", "g4", "g5", "g6",
+                                      "sd", "sm", "sh", "gh", "gc"])}
+    grid, dens = [], []
+    for y in range(H):
+        row, drow = [], []
+        for x in range(gw):
+            d = nz.fbm(x / 40, y / 19, 5)
+            d = (d - 0.5) * 2.8 + 0.5
+            weight = 0.3 + 0.7 * (y / H) ** 0.9 + 0.15 * (x / gw)
+            d = clamp(d * weight * (1 - 0.6 * text_calm(x - PAN_GAS / 2, y)))
+            g = dq(d, 7, x, y)
+            row.append(dq(y / H, 3, x, y) if g == 0 else 2 + g)
+            drow.append(g)
+        grid.append(row)
+        dens.append(drow)
+
+    # Faint baked stars, thinner inside dense gas.
+    for _ in range(gw * H // 34):
+        x, y = rnd.randrange(gw), rnd.randrange(H)
+        if dens[y][x] >= 4 and rnd.random() < 0.7:
+            continue
+        if text_calm(x - PAN_GAS / 2, y) > 0.4:
+            continue
+        roll = rnd.random()
+        grid[y][x] = ix["sd"] if roll < 0.7 else ix["sm"] if roll < 0.95 else ix["sh"]
+
+    # Tiny distant galaxies: a warm core with a smudged halo.
+    for _ in range(14):
+        x, y = rnd.randrange(2, gw - 3), rnd.randrange(2, H - 3)
+        if text_calm(x - PAN_GAS / 2, y) > 0.05:
+            continue
+        shape = rnd.choice([[(-1, 0), (1, 0)], [(-1, 0), (1, 0), (2, 0)], [(-1, -1), (1, 1)],
+                            [(0, -1), (0, 1)], [(-1, 1), (1, -1), (2, -1)]])
+        grid[y][x] = ix["gc"]
+        for dx, dy in shape:
+            grid[y + dy][x + dx] = ix["gh"]
+
+    return grid, [rgb(c) for c in pal_hex]
+
+
+def cliff_layer(nz: Noise):
+    cw = W + PAN_CLIFF
+    pal = [(0, 0, 0, 0), rgb(PAL["haze"], 45), rgb(PAL["haze"], 95)] + [rgb(c) for c in PAL["cliff"]]
+    grid = [[0] * cw for _ in range(H)]
+    inside = [[False] * cw for _ in range(H)]
+    for x in range(cw):
+        u = x / cw
+        e = (70 - 30 * u ** 1.25 + (nz.fbm(x / 15, 3.7, 4) - 0.5) * 34
+             + (nz.fbm(x / 4, 9.1, 3) - 0.5) * 6)
+        e = max(e, 41)
+        for y in range(H):
+            edge = e - (nz.fbm(x / 7, y / 7, 3) - 0.45) * 10   # billowing overhangs
+            if y >= edge:
+                inside[y][x] = True
+                depth = y - edge
+                b = (0.9 * math.exp(-depth / 11)
+                     + (nz.fbm(x / 5, y / 5, 3) - 0.5) * 0.95
+                     + (nz.fbm(x / 2.5, y / 12, 2) - 0.5) * 0.4 + 0.02)
+                grid[y][x] = 3 + dq(clamp(b), 8, x, y)
+            else:
+                dist = edge - y
+                if dist < 9:
+                    grid[y][x] = dq((1 - dist / 9) ** 1.7 * 0.95, 3, x, y)
+    # Rim light where dust meets open space (lit from above).
+    for y in range(1, H):
+        for x in range(cw):
+            if inside[y][x] and not inside[y - 1][x]:
+                grid[y][x] = 3 + 6 + (BAYER[y % 4][x % 4] < 7)
+    return grid, pal
+
+
+def spike_star(x, y, length, colour, cls):
+    """A star with Webb's look: 6 long spikes (vertical + two at 30°) and 2 short ones."""
+    px: dict[tuple[int, int], float] = {}
+
+    def put(a, b, o):
+        px[(a, b)] = max(px.get((a, b), 0.0), o)
+
+    put(x, y, 1.0)
+    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        put(x + dx, y + dy, 0.85)
+    for dx, dy in ((1, 1), (-1, -1), (1, -1), (-1, 1)):
+        put(x + dx, y + dy, 0.35)
+    for i in range(2, length + 1):
+        o = (1 - i / (length + 1)) ** 1.3
+        put(x, y - i, o)
+        put(x, y + i, o)
+        dy = round(i * 0.55)
+        for s in (1, -1):
+            put(x + s * i, y - dy, o * 0.85)
+            put(x + s * i, y + dy, o * 0.85)
+        if i <= max(2, length // 3):
+            put(x + i, y, o * 0.45)
+            put(x - i, y, o * 0.45)
+    buckets: dict[float, list[str]] = {}
+    for (a, b), o in px.items():
+        q = round(o * 6) / 6
+        if q > 0:
+            buckets.setdefault(round(q, 2), []).append(r(a, b, 1, 1, P))
+    inner = "".join(f'<g opacity="{q:g}">{"".join(v)}</g>' for q, v in sorted(buckets.items()))
+    return f'<g class="{cls}" fill="{colour}">{inner}</g>'
+
+
+TELESCOPE = [  # mirror (a/b gold, c dark), bus (k), sunshield (T/t/s)
+    ".........aba.........",
+    ".......abbabba.......",
+    "......abbabbabb......",
+    ".....abbabbabbab.....",
+    ".....bbabbacbabb.....",
+    ".....abbabbabbab.....",
+    "......abbabbabb......",
+    ".......abbabba.......",
+    ".........bab.........",
+    ".........kkk.........",
+    "......ttttttttt......",
+    "..tttttTTTTTTTttttt..",
+    "tttTTTTTTTTTTTTTTTttt",
+    "..sssssssssssssssss..",
+]
+
+
+def telescope(x0, y0):
+    colours = {"a": PAL["gold"][1], "b": PAL["gold"][0], "c": PAL["gold"][2],
+               "k": PAL["gold"][2], "T": PAL["shield"][0], "t": PAL["shield"][1],
+               "s": PAL["shield"][2]}
+    runs: dict[str, list[str]] = {}
+    for y, line in enumerate(TELESCOPE):
+        x = 0
+        while x < len(line):
+            ch = line[x]
+            w = 1
+            while x + w < len(line) and line[x + w] == ch:
+                w += 1
+            if ch in colours:
+                runs.setdefault(colours[ch], []).append(r(x0 + x, y0 + y, w, 1, P))
+            x += w
+    body = "".join(f'<g fill="{c}">{"".join(v)}</g>' for c, v in runs.items())
+    beacon = r(x0 + 19, y0 + 12, 1, 1, P, PAL["beacon"], ' class="blink"')
+    return f'<g class="bob">{body}{beacon}</g>'
+
+
 def header() -> str:
-    P, W, H, HZ = 4, 240, 84, 58
-    CX = W // 2
-    rnd = random.Random(7)
+    rnd = random.Random(42)
+    nz_gas, nz_cliff = Noise(11), Noise(23)
     defs, parts = [], []
 
-    # Sky: banded with 2-row checker dithering between bands.
-    bounds = [0, 20, 33, 42, 48, 53, HZ]
-    for i in range(len(bounds) - 1):
-        parts.append(r(0, bounds[i], W, bounds[i + 1] - bounds[i], P, PAL["sky"][i]))
-    for i in range(1, len(bounds) - 1):
-        c = PAL["sky"][i]
-        defs.append(f'<pattern id="d{i}" width="{2 * P}" height="{2 * P}" patternUnits="userSpaceOnUse">'
-                    f'<rect width="{P}" height="{P}" fill="{c}"/>'
-                    f'<rect x="{P}" y="{P}" width="{P}" height="{P}" fill="{c}"/></pattern>')
-        parts.append(f'<rect y="{(bounds[i] - 2) * P}" width="{W * P}" height="{2 * P}" fill="url(#d{i})"/>')
+    gas, gas_pal = gas_layer(nz_gas, rnd)
+    cliffs, cliff_pal = cliff_layer(nz_cliff)
 
-    # Stars that twinkle on four different clocks.
-    stars = []
-    for _ in range(60):
-        x, y = rnd.randrange(2, W - 2), rnd.randrange(1, 46)
-        if abs(x - CX) < 26 and y > 33:
+    # Far layer: gas, faint stars, twinkles and the bright spiked stars.
+    far = [image(gas, gas_pal, P)]
+    tw = []
+    for _ in range(34):
+        x, y = rnd.randrange(1, W + PAN_GAS - 1), rnd.randrange(1, 50)
+        if in_box(x - PAN_GAS // 2, y, NAME_BOX, 2) or in_box(x - PAN_GAS // 2, y, TAG_BOX, 1):
             continue
-        if 6 <= y <= 34 and abs(x - CX) < 112:
-            continue
-        cls = f"t{rnd.randrange(4)}"
-        if rnd.random() < 0.12:
-            stars.append(f'<g class="{cls}">{r(x, y - 1, 1, 3, P)}{r(x - 1, y, 3, 1, P)}</g>')
-        else:
-            op = rnd.choice([0.35, 0.55, 0.8])
-            stars.append(r(x, y, 1, 1, P, extra=f' class="{cls}" opacity="{op}"'))
-    parts.append(f'<g fill="{PAL["star"]}">{"".join(stars)}</g>')
+        tw.append(r(x, y, 1, 1, P, extra=f' class="t{rnd.randrange(4)}"'))
+    far.append(f'<g fill="{PAL["star_hi"]}">{"".join(tw)}</g>')
+    for i, (x, y, length, colour) in enumerate([
+        (14, 9, 9, PAL["star_hi"]), (54, 44, 6, "#c9dbef"), (186, 46, 7, "#f0dcbc"),
+        (66, 3, 4, "#c9dbef"), (174, 13, 5, PAL["star_hi"]), (233, 40, 6, "#c9dbef"),
+        (122, 41, 4, "#f0dcbc"), (6, 38, 4, "#f0dcbc"),
+    ]):
+        far.append(spike_star(x, y, length, colour, f"p{i % 3}"))
+    parts.append(f'<g class="pan1">{"".join(far)}</g>')
 
-    # Shooting star, once per cycle.
-    parts.append(f'<g class="shoot" fill="{PAL["star"]}">'
-                 + r(200, 6, 1, 1, P) + r(201, 5, 2, 1, P, extra=' opacity=".6"')
-                 + r(203, 4, 2, 1, P, extra=' opacity=".3"') + "</g>")
+    # Near layer: the dust cliffs drift a little faster (parallax).
+    parts.append(f'<g class="pan2">{image(cliffs, cliff_pal, P)}</g>')
 
-    # Sun with halo, gradient bands and stripes that slide down.
-    cy, R = 56, 19
-    top = cy - R
-
-    def disc(rad):
-        rows = []
-        for y in range(cy - rad, HZ):
-            dy = y + 0.5 - cy
-            if abs(dy) >= rad:
-                continue
-            hw = math.sqrt(rad * rad - dy * dy)
-            x0, x1 = round(CX - hw), round(CX + hw)
-            rows.append((y, x0, x1 - x0))
-        return rows
-
-    for rad, op in ((R + 5, 0.25), (R + 2, 0.45)):
-        parts.append(f'<g fill="{PAL["halo"]}" opacity="{op}">'
-                     + "".join(r(x, y, w, 1, P) for y, x, w in disc(rad)) + "</g>")
-
-    sun_rows = []
-    span = HZ - top
-    for y, x, w in disc(R):
-        idx = min(len(PAL["sun"]) - 1, int((y - top) / span * len(PAL["sun"])))
-        sun_rows.append(r(x, y, w, 1, P, PAL["sun"][idx]))
-
-    s_top, n_str = 46, 3
-    frames = max(2, round((HZ - s_top) / n_str))
-    stripes = []
-    for i in range(n_str):
-        ys, hs = [], []
-        for f in range(frames):
-            ph = (i + f / frames) / n_str
-            ys.append(round(s_top + ph * (HZ - s_top)) * P)
-            hs.append((1 if ph < 0.45 else 2) * P)
-        stripes.append(f'<rect width="{W * P}" fill="#000">'
-                       + discrete("y", ys, 2.4) + discrete("height", hs, 2.4) + "</rect>")
-    defs.append(f'<mask id="sunmask" maskUnits="userSpaceOnUse" x="0" y="0" width="{W * P}" height="{H * P}">'
-                f'<rect width="{W * P}" height="{H * P}" fill="#fff"/>{"".join(stripes)}</mask>')
-    parts.append(f'<g mask="url(#sunmask)">{"".join(sun_rows)}</g>')
-
-    # Mountains, two layers.
-    parts.append(columns(ridge(rnd, W, 30, 0.7, 0.2), HZ, P, PAL["mtn_back"], PAL["mtn_back_rim"]))
-    parts.append(columns(ridge(rnd, W, 15, 0.7, 0.08), HZ, P, PAL["mtn_front"], PAL["mtn_front_rim"]))
-
-    # Ground, horizon glow, sun reflection.
-    parts.append(r(0, HZ, W, H - HZ, P, PAL["ground"]))
-    parts.append(r(0, HZ, W, 1, P, PAL["horizon"]))
-    defs.append(f'<pattern id="hz" width="{2 * P}" height="{P}" patternUnits="userSpaceOnUse">'
-                f'<rect width="{P}" height="{P}" fill="{PAL["horizon"]}"/></pattern>')
-    base_w = 2 * round(math.sqrt(R * R - (HZ - 0.5 - cy) ** 2))
-    for j in range(1, 6):
-        w = round(base_w * (1 - j * 0.16))
-        if w > 0:
-            parts.append(r(CX - w // 2, HZ + 1 + j * 2, w, 1, P, PAL["sun"][-2],
-                           extra=f' opacity="{0.22 - j * 0.035:.2f}"'))
-
-    # Perspective grid: vertical lines as stepped pixel runs.
-    grid = []
-    depth = H - HZ
-    for k in range(-11, 12):
-        prev = None
-        for y in range(HZ + 3, H):
-            t = (y - HZ) / depth
-            x = round(CX + k * 22 * t)
-            a, b = (x, x) if prev is None else (min(prev, x), max(prev, x))
-            if b - a + 1 > 22 * t * 0.45:
-                prev = x
-                continue
-            if b >= 0 and a < W:
-                a, b = max(a, 0), min(b, W - 1)
-                grid.append(r(a, y, b - a + 1, 1, P))
-            prev = x
-    # Horizontal lines rushing toward the viewer.
-    n_h, fr, dur = 6, 5, 3.0
-    for i in range(n_h):
-        ys, ops = [], []
-        for f in range(fr):
-            ph = (i + f / fr) / n_h
-            ys.append(max(HZ + 3, round(HZ + depth * ph ** 2.1)) * P)
-            ops.append(round(0.15 + 0.8 * ph, 2))
-        grid.append(f'<rect width="{W * P}" height="{P}">'
-                    + discrete("y", ys, dur) + discrete("opacity", ops, dur) + "</rect>")
-    parts.append(f'<g fill="{PAL["grid"]}" opacity=".7">{"".join(grid)}</g>')
+    parts.append(telescope(213, 3))
 
     # Name, two-tone with a drop shadow.
     sc = 2
-    nx = (W - text_width(NAME) * sc) // 2
-    ny = 8
+    nx, ny = (W - text_width(NAME) * sc) // 2, 8
     parts.append(f'<g fill="{PAL["shadow"]}">{"".join(text_rects(NAME, nx + 1, ny + 1, sc, P))}</g>')
     parts.append("".join(text_rects(NAME, nx, ny, sc, P,
                                     row_fill=lambda row: PAL["text"] if row < 4 else PAL["text_low"])))
 
     # Tagline typed out, with a block cursor.
-    tw = text_width(TAGLINE)
-    tx, ty = (W - tw) // 2, 26
+    tw_ = text_width(TAGLINE)
+    tx, ty = (W - tw_) // 2, 26
     edges = char_edges(TAGLINE)
     cycle, t0, per_char, hold_end = 12.0, 0.6, 0.07, 11.2
-    kts, widths, curx = [0.0], [0], [tx]
+    kts, widths, curx = [0.0], [0], [tx * P]
     for n, e in enumerate(edges):
         kts.append((t0 + n * per_char) / cycle)
-        widths.append(e * P)
+        widths.append((e + 1) * P)
         curx.append((tx + e + 1) * P)
     kts.append(hold_end / cycle)
     widths.append(0)
     curx.append(tx * P)
-    defs.append(f'<clipPath id="tag"><rect x="{tx * P}" y="{ty * P}" height="{7 * P}" width="0">'
+    defs.append(f'<clipPath id="tag"><rect x="{tx * P}" y="{ty * P}" height="{8 * P}" width="0">'
                 + discrete("width", widths, cycle, kts) + "</rect></clipPath>")
-    parts.append(f'<g clip-path="url(#tag)" fill="{PAL["accent"]}">{"".join(text_rects(TAGLINE, tx, ty, 1, P))}</g>')
-    parts.append(f'<rect class="blink" y="{ty * P}" width="{4 * P}" height="{7 * P}" fill="{PAL["accent"]}" opacity=".75">'
-                 + discrete("x", curx, cycle, kts) + "</rect>")
+    parts.append(f'<g clip-path="url(#tag)"><g fill="{PAL["shadow"]}">'
+                 f'{"".join(text_rects(TAGLINE, tx + 1, ty + 1, 1, P))}</g>'
+                 f'<g fill="{PAL["accent"]}">{"".join(text_rects(TAGLINE, tx, ty, 1, P))}</g></g>')
+    parts.append(f'<rect class="blink" y="{ty * P}" width="{4 * P}" height="{7 * P}" '
+                 f'fill="{PAL["accent"]}" opacity=".75">' + discrete("x", curx, cycle, kts) + "</rect>")
 
-    style = """
-.t0{animation:tw 3.1s steps(1) infinite}
-.t1{animation:tw 4.3s steps(1) .8s infinite}
-.t2{animation:tw 5.7s steps(1) 1.9s infinite}
-.t3{animation:tw 2.3s steps(1) 1.2s infinite}
-@keyframes tw{0%,100%{opacity:1}50%{opacity:.2}}
-.blink{animation:bl 1s steps(1) infinite}
-@keyframes bl{50%{opacity:0}}
-.shoot{opacity:0;animation:sh 11s linear 2s infinite}
-@keyframes sh{0%{opacity:0;transform:translate(0,0)}1%{opacity:1}
- 9%{opacity:1;transform:translate(-160px,40px)}10%,100%{opacity:0;transform:translate(-176px,44px)}}
-@media (prefers-reduced-motion:reduce){*{animation:none!important}}
+    style = f"""
+.t0{{animation:tw 3.1s steps(1) infinite}}
+.t1{{animation:tw 4.3s steps(1) .8s infinite}}
+.t2{{animation:tw 5.7s steps(1) 1.9s infinite}}
+.t3{{animation:tw 2.3s steps(1) 1.2s infinite}}
+@keyframes tw{{0%,100%{{opacity:1}}50%{{opacity:.15}}}}
+.p0{{animation:pu 4s ease-in-out infinite}}
+.p1{{animation:pu 5.5s ease-in-out 1.3s infinite}}
+.p2{{animation:pu 3.2s ease-in-out .6s infinite}}
+@keyframes pu{{0%,100%{{opacity:1}}50%{{opacity:.6}}}}
+.pan1{{animation:pan1 60s steps({PAN_GAS}) infinite alternate}}
+@keyframes pan1{{to{{transform:translateX(-{PAN_GAS * P}px)}}}}
+.pan2{{animation:pan2 60s steps({PAN_CLIFF}) infinite alternate}}
+@keyframes pan2{{to{{transform:translateX(-{PAN_CLIFF * P}px)}}}}
+.bob{{animation:bob 5s steps(1) infinite}}
+@keyframes bob{{50%{{transform:translateY({P}px)}}}}
+.blink{{animation:bl 1s steps(1) infinite}}
+@keyframes bl{{50%{{opacity:0}}}}
+@media (prefers-reduced-motion:reduce){{*{{animation:none!important}}}}
 """
     return svg(W * P, H * P, defs, parts, style, notched(W, H, P),
-               "Pixel-art synthwave sunset with the name Tantely and the tagline "
-               "data analyst, SQL, Power BI, Python")
+               "Pixel-art deep-space nebula in the style of James Webb telescope images, "
+               "with the name Tantely and the tagline data analyst, SQL, Power BI, Python")
 
 
 # ------------------------------------------------------------------------- terminal
@@ -377,9 +498,13 @@ def terminal() -> str:
     defs, parts = [], []
 
     parts.append(r(0, 0, W, H, P, PAL["panel"]))
+    rnd = random.Random(5)  # a few faint stars behind the text
+    parts.append(f'<g fill="{PAL["star_dim"]}" opacity=".5">'
+                 + "".join(r(rnd.randrange(W), rnd.randrange(bar + 1, H), 1, 1, P) for _ in range(40))
+                 + "</g>")
     parts.append(r(0, 0, W, bar, P, PAL["bar"]))
     parts.append(r(0, bar, W, 1, P, PAL["border"]))
-    for i, c in enumerate((PAL["sun"][3], PAL["sun"][0], PAL["accent"])):
+    for i, c in enumerate(PAL["dots"]):
         parts.append(r(5 + i * 7, 3, 4, 4, P, c))
     title = "~/TANTELYFOO"
     parts.append(f'<g fill="{PAL["dim"]}">'
@@ -399,7 +524,7 @@ def terminal() -> str:
         cur_y.append(yu * P)
 
     def prompt(y, start):
-        return (f'<g fill="{PAL["sun"][1]}" opacity="0">'
+        return (f'<g fill="{PAL["prompt"]}" opacity="0">'
                 + discrete("opacity", [0, 1, 0], cycle, [0, start / cycle, END / cycle])
                 + "".join(text_rects(">", x0, y, 1, P)) + "</g>")
 
@@ -423,10 +548,10 @@ def terminal() -> str:
                 cursor_at(tt, x0 + pw + e + 1, y)
             times.append(END)
             widths.append(0)
-            reveal(n, y, widths, times, PAL["text"], line)
+            reveal(n, y, widths, times, PAL["cmd"], line)
             t += len(line) * per_char + 0.45
         else:
-            reveal(n, y, [0, (text_width(line) + 1) * P, 0], [0.0, t, END], PAL["accent"], line)
+            reveal(n, y, [0, (text_width(line) + 1) * P, 0], [0.0, t, END], PAL["out"], line)
             t += 0.7
 
     # Final empty prompt with a blinking cursor, then back to the top.
@@ -434,7 +559,7 @@ def terminal() -> str:
     parts.append(prompt(y, t))
     cursor_at(t, x0 + pw, y)
     cursor_at(END, x0 + pw, first_y)
-    parts.append(f'<rect class="blink" width="{4 * P}" height="{7 * P}" fill="{PAL["text"]}" opacity=".8">'
+    parts.append(f'<rect class="blink" width="{4 * P}" height="{7 * P}" fill="{PAL["cmd"]}" opacity=".8">'
                  + discrete("x", cur_x, cycle, cur_kts) + discrete("y", cur_y, cycle, cur_kts) + "</rect>")
 
     # Pixel border.
