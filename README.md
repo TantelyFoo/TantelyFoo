@@ -1,3 +1,15 @@
+<p align="center">
+  <img src="assets/header.svg" width="100%" alt="Pixel-art deep-space nebula in the style of James Webb telescope images: Tantely, data analyst, SQL, Power BI, Python">
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-0d1422?style=flat-square&logo=python&logoColor=cfa06c" alt="Python"> <img src="https://img.shields.io/badge/SQL-0d1422?style=flat-square&logo=sqlite&logoColor=cfa06c" alt="SQL"> <img src="https://img.shields.io/badge/Power%20BI-0d1422?style=flat-square&logoColor=cfa06c" alt="Power BI"> <img src="https://img.shields.io/badge/FastAPI-0d1422?style=flat-square&logo=fastapi&logoColor=cfa06c" alt="FastAPI"> <img src="https://img.shields.io/badge/HTMX-0d1422?style=flat-square&logo=htmx&logoColor=cfa06c" alt="HTMX"> <img src="https://img.shields.io/badge/Claude%20Code-0d1422?style=flat-square&logo=claude&logoColor=cfa06c" alt="Claude Code">
+</p>
+
+<p align="center">
+  <img src="assets/terminal.svg" width="100%" alt="Terminal: whoami, data analyst in Chilliwack, BC; now building job-app with Claude Code; next Docker and CI/CD">
+</p>
+
 ## Tantely Rakotoarisoa
 
 Data analyst (SQL, Power BI, Python) building software with an AI coding assistant. Based in Chilliwack, BC.
@@ -21,4 +33,8 @@ The repository is private because it holds my personal data (job applications an
 
 **Learning next:** Docker and CI/CD with GitHub Actions.
 
-[LinkedIn](https://www.linkedin.com/in/tantely-rakotoarisoa)
+<p align="center">
+  <a href="https://www.linkedin.com/in/tantely-rakotoarisoa"><img src="https://img.shields.io/badge/LinkedIn-0d1422?style=flat-square&logo=linkedin&logoColor=9db6d2" alt="LinkedIn"></a>
+</p>
+
+<sub>Header and terminal are pixel art drawn by <code>scripts/gen_assets.py</code>: edit the text at the top and run <code>uv run scripts/gen_assets.py</code>.</sub>
